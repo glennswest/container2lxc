@@ -485,7 +485,7 @@ lxc.console.logfile = /var/lib/lxc/{template_name}/console.log
         self.logger.info("Adding forever sleep to keep container running after Docker command")
         return f"""{{
     # Start the Docker command in background
-    {command_str} &
+    ( {command_str} ) &
     DOCKER_PID=$!
 
     # Function to clean up on exit
@@ -1048,11 +1048,12 @@ DISTRIB_DESCRIPTION="Ubuntu 20.04 LTS (Container)"
                 if ld_symlink.is_symlink():
                     try:
                         link_target = str(ld_symlink.readlink())
-                        # Check if it's a broken relative symlink like "./lib/x86_64-linux-gnu/ld-2.31.so"
-                        if link_target.startswith('./lib/'):
+                        # Check if it's a broken relative symlink starting with "./"
+                        if link_target.startswith('./'):
                             # Convert relative path to absolute path from root
                             # "./lib/x86_64-linux-gnu/ld-2.31.so" becomes "/lib/x86_64-linux-gnu/ld-2.31.so"
-                            new_target = link_target[1:]  # Remove leading '.' -> "/lib/x86_64-linux-gnu/ld-2.31.so"
+                            # "./lib/x86_64-linux-gnu/ld-linux-x86-64.so.2" becomes "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"
+                            new_target = link_target[1:]  # Remove leading '.' -> "/lib/x86_64-linux-gnu/..."
                             target_file = rootfs_dir / new_target.lstrip('/')
 
                             # Only fix if target actually exists
@@ -1067,6 +1068,7 @@ DISTRIB_DESCRIPTION="Ubuntu 20.04 LTS (Container)"
                             # Try common locations for the dynamic linker
                             possible_targets = [
                                 "/lib/x86_64-linux-gnu/ld-2.31.so",
+                                "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",  # nginx:latest pattern
                                 "/lib64/ld-2.31.so",
                                 "/usr/lib/x86_64-linux-gnu/ld-2.31.so"
                             ]
@@ -1083,7 +1085,9 @@ DISTRIB_DESCRIPTION="Ubuntu 20.04 LTS (Container)"
 
             # Fix other common broken symlinks in Ubuntu systems
             common_broken_symlinks = [
-                # (directory, symlink_name, expected_relative_pattern, correct_target)
+                # Check /var/run -> ./run (creates circular reference)
+                ("var", "run", "./run", "/run"),
+                # Other common patterns
                 ("usr/lib64", "ld-linux-x86-64.so.2", "./", "../lib/x86_64-linux-gnu/ld-2.31.so"),
                 ("lib", "cpp", "./", "/usr/bin/cpp"),
                 ("usr/lib", "cpp", "./", "../../bin/cpp"),
@@ -1096,14 +1100,22 @@ DISTRIB_DESCRIPTION="Ubuntu 20.04 LTS (Container)"
                     if symlink_path.is_symlink():
                         try:
                             link_target = str(symlink_path.readlink())
-                            if link_target.startswith(pattern) and not symlink_path.resolve().exists():
+                            # Fix if it matches pattern OR creates circular reference
+                            is_circular = False
+                            try:
+                                # Check if symlink creates circular reference
+                                symlink_path.resolve()
+                            except (OSError, RuntimeError):
+                                is_circular = True
+
+                            if (link_target.startswith(pattern) or is_circular):
                                 # Try to fix with suggested target if it exists
                                 suggested_path = rootfs_dir / suggested_target.lstrip('/')
                                 if suggested_path.exists():
                                     symlink_path.unlink()
                                     symlink_path.symlink_to(suggested_target)
                                     fixed_count += 1
-                                    self.logger.debug(f"Fixed broken symlink: {dir_name}/{symlink_name} -> {suggested_target}")
+                                    self.logger.info(f"Fixed broken symlink: {dir_name}/{symlink_name} -> {suggested_target}")
                         except (OSError, RuntimeError) as e:
                             self.logger.debug(f"Could not fix symlink {dir_name}/{symlink_name}: {e}")
 
