@@ -1,0 +1,6 @@
+# Core dependencies for container2lxc
+# This tool primarily uses Python standard library modules
+# Additional dependencies may be added as needed
+
+# No external dependencies required for basic functionality
+# The script uses built-in modules: argparse, json, logging, os, shutil, subprocess, sys, tarfile, tempfile, pathlib, typing
