@@ -18,11 +18,14 @@ from pathlib import Path
 from typing import List, Dict, Tuple, Optional
 
 class Container2LXCTester:
-    def __init__(self, proxmox_host: str = "root@pvex.gw.lo"):
+    def __init__(self, proxmox_host: str = "root@pvex.gw.lo", cleanup: bool = True):
         self.proxmox_host = proxmox_host
         self.script_path = Path(__file__).parent / "container2lxc.py"
         self.test_results = []
         self.container_counter = 200  # Start LXC IDs from 200 for testing
+        self.cleanup_enabled = cleanup
+        self.created_templates = []  # Track templates for cleanup
+        self.pulled_images = []  # Track Docker images for cleanup
 
     def get_test_containers(self) -> List[Dict[str, str]]:
         """
@@ -265,9 +268,76 @@ class Container2LXCTester:
         except Exception as e:
             return False, "", str(e)
 
+    def cleanup_docker_image(self, image: str) -> None:
+        """Remove Docker image from local system."""
+        if not self.cleanup_enabled:
+            return
+
+        try:
+            print(f"    Cleaning up Docker image: {image}")
+            # Remove the image
+            subprocess.run(["docker", "rmi", image],
+                         capture_output=True, timeout=60)
+        except Exception as e:
+            print(f"    Warning: Failed to cleanup Docker image {image}: {e}")
+
+    def cleanup_lxc_template(self, template_name: str) -> None:
+        """Remove LXC template from Proxmox server."""
+        if not self.cleanup_enabled:
+            return
+
+        try:
+            print(f"    Cleaning up LXC template: {template_name}")
+            # Remove template from Proxmox server
+            template_path = f"/var/lib/vz/template/cache/{template_name}.tar.gz"
+            subprocess.run(["ssh", self.proxmox_host, "rm", "-f", template_path],
+                         capture_output=True, timeout=60)
+
+            # Also remove local template file if it exists
+            local_template = f"/tmp/{template_name}.tar.gz"
+            subprocess.run(["rm", "-f", local_template],
+                         capture_output=True, timeout=30)
+        except Exception as e:
+            print(f"    Warning: Failed to cleanup template {template_name}: {e}")
+
+    def cleanup_all(self) -> None:
+        """Clean up all Docker images and LXC templates created during testing."""
+        if not self.cleanup_enabled:
+            print("Cleanup disabled - skipping cleanup")
+            return
+
+        print("\nCleaning up test artifacts...")
+
+        # Clean up LXC templates
+        for template_name in self.created_templates:
+            self.cleanup_lxc_template(template_name)
+
+        # Clean up Docker images
+        for image in self.pulled_images:
+            self.cleanup_docker_image(image)
+
+        # Prune unused Docker containers and images
+        try:
+            print("    Pruning unused Docker containers...")
+            subprocess.run(["docker", "container", "prune", "-f"],
+                         capture_output=True, timeout=120)
+            print("    Pruning unused Docker images...")
+            subprocess.run(["docker", "image", "prune", "-f"],
+                         capture_output=True, timeout=120)
+        except Exception as e:
+            print(f"    Warning: Failed to prune Docker resources: {e}")
+
+        print("Cleanup completed.")
+
     def create_template(self, container: Dict[str, str]) -> Tuple[bool, str]:
         """Create LXC template from container image."""
         print(f"  Creating template from {container['image']}...")
+
+        # Track images and templates for cleanup
+        if container['image'] not in self.pulled_images:
+            self.pulled_images.append(container['image'])
+        if container['name'] not in self.created_templates:
+            self.created_templates.append(container['name'])
 
         cmd = [
             "python3", str(self.script_path),
@@ -412,6 +482,13 @@ class Container2LXCTester:
             except:
                 pass  # Cleanup errors are not critical
 
+            # Clean up template after test (if enabled)
+            if self.cleanup_enabled and not container.get('skip_reason'):
+                self.cleanup_lxc_template(container['name'])
+                # Remove from tracking list since we've cleaned it up
+                if container['name'] in self.created_templates:
+                    self.created_templates.remove(container['name'])
+
         return result
 
     def run_tests(self, categories: Optional[List[str]] = None,
@@ -453,6 +530,9 @@ class Container2LXCTester:
 
         # Print final summary
         self.print_summary()
+
+        # Final cleanup of any remaining artifacts
+        self.cleanup_all()
 
     def print_summary(self) -> None:
         """Print detailed test summary."""
@@ -516,14 +596,18 @@ def main():
                        help="Limit number of containers to test")
     parser.add_argument("--proxmox-host", default="root@pvex.gw.lo",
                        help="Proxmox host for testing")
+    parser.add_argument("--no-cleanup", action="store_true",
+                       help="Skip cleanup of images and templates (useful for debugging)")
 
     args = parser.parse_args()
 
-    tester = Container2LXCTester(proxmox_host=args.proxmox_host)
+    tester = Container2LXCTester(proxmox_host=args.proxmox_host,
+                               cleanup=not args.no_cleanup)
 
     print("Container2LXC Comprehensive Test Suite")
     print("======================================")
     print(f"Proxmox Host: {args.proxmox_host}")
+    print(f"Cleanup: {'Disabled' if args.no_cleanup else 'Enabled'}")
 
     if args.categories:
         print(f"Testing Categories: {', '.join(args.categories)}")

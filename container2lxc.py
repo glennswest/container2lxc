@@ -179,6 +179,45 @@ class Container2LXC:
         except subprocess.CalledProcessError as e:
             raise RuntimeError(f"Failed to upload template to Proxmox: {e}")
 
+    def _get_ssh_public_keys(self) -> Optional[str]:
+        """Get SSH public keys from user's .ssh directory."""
+        ssh_dir = Path.home() / ".ssh"
+
+        if not ssh_dir.exists():
+            self.logger.debug("No ~/.ssh directory found")
+            return None
+
+        # First try authorized_keys
+        authorized_keys = ssh_dir / "authorized_keys"
+        if authorized_keys.exists():
+            try:
+                keys_content = authorized_keys.read_text().strip()
+                if keys_content:
+                    self.logger.info("Found authorized_keys file for SSH access")
+                    return keys_content
+            except Exception as e:
+                self.logger.debug(f"Could not read authorized_keys: {e}")
+
+        # If no authorized_keys, collect all public keys
+        pub_keys = list(ssh_dir.glob("*.pub"))
+        if pub_keys:
+            try:
+                all_keys = []
+                for pub_key in pub_keys:
+                    key_content = pub_key.read_text().strip()
+                    if key_content:
+                        all_keys.append(key_content)
+
+                if all_keys:
+                    combined_keys = "\n".join(all_keys)
+                    self.logger.info(f"Found {len(all_keys)} SSH public keys")
+                    return combined_keys
+            except Exception as e:
+                self.logger.debug(f"Could not read public keys: {e}")
+
+        self.logger.debug("No SSH public keys found")
+        return None
+
     def _create_lxc_container(self, template_name: str, lxc_name: str, lxc_id: Optional[int] = None,
                              memory: int = 1024, cores: int = 1, storage: str = "local-lvm",
                              container_info: Optional[Dict] = None) -> int:
@@ -213,8 +252,34 @@ class Container2LXC:
             "--onboot=0"
         ]
 
-        self.logger.info(f"Creating LXC container {lxc_id} ({lxc_name}) from template {template_name}")
+        # Add SSH public keys if available
+        ssh_keys = self._get_ssh_public_keys()
+        ssh_keys_remote = None
+        if ssh_keys:
+            # Create a temporary file with the SSH keys for Proxmox
+            import tempfile
+            with tempfile.NamedTemporaryFile(mode='w', delete=False, suffix='.pub') as f:
+                f.write(ssh_keys)
+                ssh_keys_file = f.name
 
+            try:
+                # Copy the SSH keys file to Proxmox host and use it
+                ssh_keys_remote = f"/tmp/ssh_keys_{lxc_id}.pub"
+                self._run_command(["scp", ssh_keys_file, f"{host}:{ssh_keys_remote}"])
+                pct_cmd.append(f"--ssh-public-keys={ssh_keys_remote}")
+                self.logger.info(f"Added SSH public keys to LXC container {lxc_id}")
+            except Exception as e:
+                self.logger.warning(f"Failed to copy SSH keys to Proxmox: {e}")
+                ssh_keys_remote = None  # Don't try to clean up if copy failed
+            finally:
+                # Clean up local temp file
+                try:
+                    import os
+                    os.unlink(ssh_keys_file)
+                except:
+                    pass
+
+        self.logger.info(f"Creating LXC container {lxc_id} ({lxc_name}) from template {template_name}")
         try:
             result = self._run_command(pct_cmd, capture_output=False)
             self.logger.info(f"LXC container {lxc_id} ({lxc_name}) created successfully")
@@ -228,92 +293,15 @@ class Container2LXC:
             return lxc_id
         except subprocess.CalledProcessError as e:
             raise RuntimeError(f"Failed to create LXC container: {e}")
+        finally:
+            # Clean up remote SSH keys file
+            if ssh_keys_remote:
+                try:
+                    self._run_command(["ssh", host, "rm", "-f", ssh_keys_remote])
+                    self.logger.debug(f"Cleaned up remote SSH keys file: {ssh_keys_remote}")
+                except:
+                    pass
 
-    def _copy_ssh_keys_to_lxc(self, lxc_id: int) -> None:
-        """Copy SSH keys from user's .ssh directory to LXC container."""
-        if not self.get_effective_proxmox_host():
-            raise RuntimeError("No Proxmox host configured for LXC operations")
-
-        host = self.get_effective_proxmox_host()
-        ssh_dir = Path.home() / ".ssh"
-
-        if not ssh_dir.exists():
-            self.logger.warning("No ~/.ssh directory found, skipping SSH key setup")
-            return
-
-        authorized_keys = ssh_dir / "authorized_keys"
-        pub_keys = list(ssh_dir.glob("*.pub"))
-
-        if not authorized_keys.exists() and not pub_keys:
-            self.logger.warning("No SSH keys found in ~/.ssh, skipping SSH key setup")
-            return
-
-        self.logger.info(f"Setting up SSH access for LXC container {lxc_id}")
-
-        try:
-            # Create root .ssh directory in container
-            self._run_command([
-                "ssh", host,
-                "pct", "exec", str(lxc_id), "--",
-                "mkdir", "-p", "/root/.ssh"
-            ])
-
-            # Set proper permissions
-            self._run_command([
-                "ssh", host,
-                "pct", "exec", str(lxc_id), "--",
-                "chmod", "700", "/root/.ssh"
-            ])
-
-            # Copy authorized_keys if it exists
-            if authorized_keys.exists():
-                self.logger.info("Copying authorized_keys to container")
-                # Read local authorized_keys and write to container
-                keys_content = authorized_keys.read_text()
-                # Use pct exec to write keys (escape quotes)
-                escaped_content = keys_content.replace('"', '\\"').replace('$', '\\$')
-                self._run_command([
-                    "ssh", host,
-                    "pct", "exec", str(lxc_id), "--",
-                    "sh", "-c", f'echo "{escaped_content}" > /root/.ssh/authorized_keys'
-                ])
-
-            # If no authorized_keys, copy public keys
-            elif pub_keys:
-                self.logger.info(f"Copying {len(pub_keys)} public keys to container")
-                all_keys = []
-                for pub_key in pub_keys:
-                    key_content = pub_key.read_text().strip()
-                    all_keys.append(key_content)
-
-                combined_keys = "\n".join(all_keys)
-                escaped_content = combined_keys.replace('"', '\\"').replace('$', '\\$')
-                self._run_command([
-                    "ssh", host,
-                    "pct", "exec", str(lxc_id), "--",
-                    "sh", "-c", f'echo "{escaped_content}" > /root/.ssh/authorized_keys'
-                ])
-
-            # Set proper permissions for authorized_keys
-            self._run_command([
-                "ssh", host,
-                "pct", "exec", str(lxc_id), "--",
-                "chmod", "600", "/root/.ssh/authorized_keys"
-            ])
-
-            # Ensure SSH service is available (install openssh-server if needed)
-            self._run_command([
-                "ssh", host,
-                "pct", "exec", str(lxc_id), "--",
-                "sh", "-c",
-                "command -v sshd >/dev/null || (apt-get update && apt-get install -y openssh-server) || (yum install -y openssh-server) || (apk add openssh) || true"
-            ])
-
-            self.logger.info(f"SSH keys copied successfully to container {lxc_id}")
-
-        except subprocess.CalledProcessError as e:
-            self.logger.warning(f"Failed to setup SSH keys for container {lxc_id}: {e}")
-            # Don't fail the entire operation for SSH key setup issues
 
     def _start_lxc_container(self, lxc_id: int) -> bool:
         """Start LXC container on Proxmox server via SSH.
@@ -518,6 +506,26 @@ lxc.console.logfile = /var/lib/lxc/{template_name}/console.log
             mount_cmd = ["ssh", host, "pct", "mount", str(lxc_id)]
             self._run_command(mount_cmd)
 
+            # Detect if this is a RHEL/UBI system first
+            config = container_info.get("Config", {})
+            image = config.get("Image", "")
+            is_rhel = False
+
+            # Check image name first
+            if "ubi" in image.lower() or "rhel" in image.lower() or "registry.access.redhat.com" in image.lower():
+                is_rhel = True
+            else:
+                # Check /etc/os-release in the mounted container
+                os_release_check = [
+                    "ssh", host,
+                    f"test -f /var/lib/lxc/{lxc_id}/rootfs/etc/os-release && grep -q 'ID=rhel' /var/lib/lxc/{lxc_id}/rootfs/etc/os-release"
+                ]
+                try:
+                    self._run_command(os_release_check)
+                    is_rhel = True
+                except subprocess.CalledProcessError:
+                    pass
+
             # Detect if this is a busybox-based system (like Alpine)
             busybox_check = [
                 "ssh", host,
@@ -530,7 +538,21 @@ lxc.console.logfile = /var/lib/lxc/{template_name}/console.log
                 self.logger.info("Detected busybox system, using busybox init")
             except subprocess.CalledProcessError:
                 use_busybox = False
-                self.logger.info("Standard Linux system detected, using dumb-init")
+                # Check for systemd in RHEL systems
+                has_systemd = False
+                if is_rhel:
+                    systemd_check = [
+                        "ssh", host,
+                        f"test -f /var/lib/lxc/{lxc_id}/rootfs/usr/lib/systemd/systemd"
+                    ]
+                    try:
+                        self._run_command(systemd_check)
+                        has_systemd = True
+                        self.logger.info("RHEL/UBI system with systemd detected, preserving systemd")
+                    except subprocess.CalledProcessError:
+                        self.logger.info("RHEL/UBI system detected, using ubi-init")
+                else:
+                    self.logger.info("Standard Linux system detected, using dumb-init")
 
             if use_busybox:
                 # Fix broken symlinks in busybox systems
@@ -571,19 +593,45 @@ EOF"""
                 self._run_command(inittab_cmd)
 
             else:
-                # Install dumb-init for non-busybox systems
-                check_dumb_init = [
-                    "ssh", host,
-                    f"test -f /var/lib/lxc/{lxc_id}/rootfs/usr/bin/dumb-init || ("
-                    f"wget -O /var/lib/lxc/{lxc_id}/rootfs/usr/bin/dumb-init https://github.com/Yelp/dumb-init/releases/download/v1.2.5/dumb-init_1.2.5_x86_64 && "
-                    f"chmod +x /var/lib/lxc/{lxc_id}/rootfs/usr/bin/dumb-init)"
-                ]
-                self._run_command(check_dumb_init)
+                if has_systemd:
+                    # For systemd-based containers, don't replace the init system
+                    self.logger.info("Preserving systemd init system, no custom init script needed")
+                    # systemd should already be set up correctly from the template
+                elif is_rhel:
+                    # Create init script that uses ubi-init (already installed in template)
+                    init_script_cmd = [
+                        "ssh", host,
+                        f"""cat > /var/lib/lxc/{lxc_id}/rootfs/sbin/init << 'EOF'
+#!/bin/bash
+# Init script using ubi-init for RHEL/UBI containers
 
-                # Create init script that uses dumb-init
-                init_script_cmd = [
-                    "ssh", host,
-                    f"""cat > /var/lib/lxc/{lxc_id}/rootfs/sbin/init << 'EOF'
+# Create essential directories
+mkdir -p /run /var/run /tmp /var/tmp /var/log /dev/shm
+
+# Use ubi-init if available, otherwise run directly
+if [ -f /usr/bin/ubi-init ] && [ -x /usr/bin/ubi-init ]; then
+    exec /usr/bin/ubi-init -- /bin/bash -c '{docker_command}'
+else
+    # Fallback: run without ubi-init
+    exec /bin/bash -c '{docker_command}'
+fi
+EOF"""
+                    ]
+                    self._run_command(init_script_cmd)
+                else:
+                    # Install dumb-init for other non-busybox systems
+                    check_dumb_init = [
+                        "ssh", host,
+                        f"test -f /var/lib/lxc/{lxc_id}/rootfs/usr/bin/dumb-init || ("
+                        f"wget -O /var/lib/lxc/{lxc_id}/rootfs/usr/bin/dumb-init https://github.com/Yelp/dumb-init/releases/download/v1.2.5/dumb-init_1.2.5_x86_64 && "
+                        f"chmod +x /var/lib/lxc/{lxc_id}/rootfs/usr/bin/dumb-init)"
+                    ]
+                    self._run_command(check_dumb_init)
+
+                    # Create init script that uses dumb-init
+                    init_script_cmd = [
+                        "ssh", host,
+                        f"""cat > /var/lib/lxc/{lxc_id}/rootfs/sbin/init << 'EOF'
 #!/bin/bash
 # Init script using dumb-init for proper signal handling
 
@@ -593,8 +641,8 @@ mkdir -p /run /var/run /tmp /var/tmp /var/log /dev/shm
 # Use dumb-init to handle signals and run Docker command
 exec /usr/bin/dumb-init -- /bin/bash -c '{docker_command}'
 EOF"""
-                ]
-                self._run_command(init_script_cmd)
+                    ]
+                    self._run_command(init_script_cmd)
 
                 # Make init script executable
                 chmod_init_cmd = [
@@ -607,7 +655,14 @@ EOF"""
             unmount_cmd = ["ssh", host, "pct", "unmount", str(lxc_id)]
             self._run_command(unmount_cmd)
 
-            init_type = "busybox init" if use_busybox else "dumb-init"
+            if use_busybox:
+                init_type = "busybox init"
+            elif has_systemd:
+                init_type = "systemd"
+            elif is_rhel:
+                init_type = "ubi-init"
+            else:
+                init_type = "dumb-init"
             self.logger.info(f"{init_type} system installed successfully in container {lxc_id}")
             return True
 
@@ -673,6 +728,12 @@ EOF"""
 
         # Always check and ensure /etc/os-release has proper content
         needs_os_release = True
+        # Initialize variables outside the conditional block
+        os_id = "ubuntu"  # Default
+        os_name = "Ubuntu"
+        version_id = "20.04.6 LTS (Focal Fossa)"
+        version_codename = "focal"
+
         if os_release_path.exists():
             try:
                 existing_content = os_release_path.read_text()
@@ -680,6 +741,11 @@ EOF"""
                 if 'ID=' in existing_content and 'VERSION_ID=' in existing_content:
                     self.logger.info("Found existing /etc/os-release file")
                     needs_os_release = False
+                    # Extract OS ID from existing file for symlink fixing
+                    for line in existing_content.split('\n'):
+                        if line.startswith('ID='):
+                            os_id = line.split('=', 1)[1].strip('"\'')
+                            break
                 else:
                     self.logger.info("Existing /etc/os-release file is incomplete, replacing")
             except Exception:
@@ -724,19 +790,59 @@ EOF"""
                 os_name = "Alpine Linux"
                 version_id = "3.16"
                 version_codename = "alpine"
+            elif "ubi" in image.lower() or "rhel" in image.lower() or "registry.access.redhat.com" in image.lower():
+                os_id = "rhel"
+                os_name = "Red Hat Enterprise Linux"
+                version_id = "9.0"
+                version_codename = "rhel"
+                if "ubi9" in image.lower() or "rhel9" in image.lower():
+                    version_id = "9.0"
+                elif "ubi8" in image.lower() or "rhel8" in image.lower():
+                    version_id = "8.0"
+
+            # Set ID_LIKE and other OS-specific fields
+            if os_id == "rhel":
+                id_like = "fedora"
+                home_url = "https://www.redhat.com/"
+                support_url = "https://access.redhat.com/"
+                bug_report_url = "https://bugzilla.redhat.com/"
+                privacy_url = "https://www.redhat.com/legal/privacy-statement"
+                ubuntu_codename = ""
+            elif os_id in ["centos"]:
+                id_like = "rhel fedora"
+                home_url = f"https://www.{os_id}.org/"
+                support_url = f"https://help.{os_id}.org/"
+                bug_report_url = f"https://bugs.{os_id}.org/"
+                privacy_url = f"https://www.{os_id}.org/legal/privacy-statement"
+                ubuntu_codename = ""
+            elif os_id == "alpine":
+                id_like = ""
+                home_url = f"https://www.alpinelinux.org/"
+                support_url = f"https://alpinelinux.org/support/"
+                bug_report_url = f"https://bugs.alpinelinux.org/"
+                privacy_url = f"https://alpinelinux.org/legal/privacy-statement"
+                ubuntu_codename = ""
+            else:
+                # Default for Ubuntu/Debian-like systems
+                id_like = "debian"
+                home_url = f"https://www.{os_id}.com/"
+                support_url = f"https://help.{os_id}.com/"
+                bug_report_url = f"https://bugs.launchpad.net/{os_id}/"
+                privacy_url = f"https://www.{os_id}.com/legal/terms-and-policies/privacy-policy"
+                ubuntu_codename = f"UBUNTU_CODENAME={version_codename}"
 
             os_release_content = f"""NAME="{os_name}"
 VERSION="{version_id}"
 ID={os_id}
-ID_LIKE=debian
+{f'ID_LIKE={id_like}' if id_like else ''}
 PRETTY_NAME="{os_name} {version_id}"
 VERSION_ID="{version_id.split()[0]}"
-HOME_URL="https://www.{os_id}.com/"
-SUPPORT_URL="https://help.{os_id}.com/"
-BUG_REPORT_URL="https://bugs.launchpad.net/{os_id}/"
-PRIVACY_POLICY_URL="https://www.{os_id}.com/legal/terms-and-policies/privacy-policy"
+HOME_URL="{home_url}"
+SUPPORT_URL="{support_url}"
+BUG_REPORT_URL="{bug_report_url}"
+PRIVACY_POLICY_URL="{privacy_url}"
 VERSION_CODENAME={version_codename}
-UBUNTU_CODENAME={version_codename}
+{ubuntu_codename}
 """
             os_release_path.write_text(os_release_content)
             # Ensure the file has proper permissions
@@ -851,6 +957,25 @@ DISTRIB_RELEASE=11
 DISTRIB_CODENAME=bullseye
 DISTRIB_DESCRIPTION="Debian GNU/Linux 11 (bullseye)"
 """
+            elif "ubi" in image.lower() or "rhel" in image.lower() or "registry.access.redhat.com" in image.lower():
+                if "ubi9" in image.lower() or "rhel9" in image.lower():
+                    lsb_content = """DISTRIB_ID=RHEL
+DISTRIB_RELEASE=9.0
+DISTRIB_CODENAME=rhel9
+DISTRIB_DESCRIPTION="Red Hat Enterprise Linux 9.0 (UBI)"
+"""
+                elif "ubi8" in image.lower() or "rhel8" in image.lower():
+                    lsb_content = """DISTRIB_ID=RHEL
+DISTRIB_RELEASE=8.0
+DISTRIB_CODENAME=rhel8
+DISTRIB_DESCRIPTION="Red Hat Enterprise Linux 8.0 (UBI)"
+"""
+                else:
+                    lsb_content = """DISTRIB_ID=RHEL
+DISTRIB_RELEASE=9.0
+DISTRIB_CODENAME=rhel9
+DISTRIB_DESCRIPTION="Red Hat Enterprise Linux 9.0 (UBI)"
+"""
             elif "alpine" in image.lower() or "busybox" in image.lower():
                 lsb_content = """DISTRIB_ID=Ubuntu
 DISTRIB_RELEASE=20.04
@@ -904,6 +1029,10 @@ DISTRIB_DESCRIPTION="Ubuntu 20.04 LTS (Container)"
         for dirname in ["proc", "sys"]:
             dir_path = rootfs_dir / dirname
             dir_path.mkdir(exist_ok=True)
+
+        # Fix common broken symlinks in RHEL/UBI containers
+        if os_id == "rhel":
+            self._fix_rhel_symlinks(rootfs_dir)
 
         self.logger.info("Essential files and directories created successfully")
 
@@ -1124,6 +1253,244 @@ DISTRIB_DESCRIPTION="Ubuntu 20.04 LTS (Container)"
 
         return fixed_count
 
+    def _fix_rhel_symlinks(self, rootfs_dir: Path) -> None:
+        """Fix common broken symlinks in RHEL/UBI containers."""
+        try:
+            fixed_count = 0
+            self.logger.info("Fixing RHEL/UBI broken symlinks...")
+
+            # Debug: List what's actually in the filesystem
+            python_site_packages = rootfs_dir / "usr/lib/python3.9/site-packages"
+            self.logger.info(f"Python site-packages directory exists: {python_site_packages.exists()}")
+            if python_site_packages.exists():
+                urllib3_dir = python_site_packages / "urllib3"
+                self.logger.info(f"urllib3 directory exists: {urllib3_dir.exists()}")
+                if urllib3_dir.exists():
+                    packages_dir = urllib3_dir / "packages"
+                    self.logger.info(f"urllib3/packages directory exists: {packages_dir.exists()}")
+                    if packages_dir.exists():
+                        # List all files in the packages directory
+                        package_files = list(packages_dir.iterdir())
+                        self.logger.info(f"Files in urllib3/packages: {[f.name for f in package_files]}")
+                        six_file = packages_dir / "six.py"
+                        six_exists = six_file.exists()
+                        six_is_symlink = six_file.is_symlink()  # This should work regardless of exists()
+                        self.logger.info(f"six.py exists: {six_exists}, is_symlink: {six_is_symlink}")
+                        if six_is_symlink:
+                            try:
+                                link_target = str(six_file.readlink())
+                                self.logger.info(f"six.py symlink target: {link_target}")
+                            except Exception as e:
+                                self.logger.info(f"Error reading six.py symlink: {e}")
+
+            # Fix urllib3.packages.six symlink
+            urllib3_six_path = rootfs_dir / "usr/lib/python3.9/site-packages/urllib3/packages/six.py"
+            self.logger.debug(f"Checking urllib3.packages.six symlink at: {urllib3_six_path}")
+            if urllib3_six_path.is_symlink():
+                link_target = str(urllib3_six_path.readlink())
+                self.logger.debug(f"Found symlink target: {link_target}")
+                # Check for malformed paths without leading / or with ./
+                if not link_target.startswith("/") or link_target.startswith("./"):
+                    # Fix malformed relative path
+                    if link_target.startswith("./"):
+                        correct_target = "/" + link_target[2:]  # Remove ./ and add /
+                    else:
+                        correct_target = "/" + link_target  # Add missing /
+                    urllib3_six_path.unlink()
+                    urllib3_six_path.symlink_to(correct_target)
+                    fixed_count += 1
+                    self.logger.info(f"Fixed urllib3.packages.six symlink: {link_target} -> {correct_target}")
+                else:
+                    self.logger.info(f"urllib3.packages.six symlink target is correct: {link_target}")
+            elif urllib3_six_path.exists():
+                self.logger.debug("urllib3.packages.six exists but is not a symlink")
+            else:
+                self.logger.debug("urllib3.packages.six symlink not found")
+
+            # Fix crypto-policies symlinks
+            crypto_policies_dir = rootfs_dir / "etc/crypto-policies/back-ends"
+            self.logger.debug(f"Checking crypto-policies directory: {crypto_policies_dir}")
+            if crypto_policies_dir.exists():
+                config_files = list(crypto_policies_dir.glob("*.config"))
+                self.logger.debug(f"Found {len(config_files)} crypto-policy config files")
+                for config_file in config_files:
+                    if config_file.is_symlink():
+                        link_target = str(config_file.readlink())
+                        self.logger.debug(f"Crypto-policy {config_file.name} target: {link_target}")
+                        # Check for malformed paths without leading / or with ./
+                        if not link_target.startswith("/") or link_target.startswith("./"):
+                            # Fix malformed relative path
+                            if link_target.startswith("./"):
+                                correct_target = "/" + link_target[2:]  # Remove ./ and add /
+                            else:
+                                correct_target = "/" + link_target  # Add missing /
+                            config_file.unlink()
+                            config_file.symlink_to(correct_target)
+                            fixed_count += 1
+                            self.logger.info(f"Fixed crypto-policies symlink: {config_file.name} -> {correct_target}")
+                        else:
+                            self.logger.debug(f"Crypto-policy {config_file.name} target is correct")
+            else:
+                self.logger.debug("Crypto-policies directory not found")
+
+            # Fix CA certificate bundle symlink
+            ca_bundle_path = rootfs_dir / "etc/pki/tls/certs/ca-bundle.crt"
+            self.logger.debug(f"Checking CA bundle symlink at: {ca_bundle_path}")
+            if ca_bundle_path.is_symlink():
+                link_target = str(ca_bundle_path.readlink())
+                self.logger.debug(f"CA bundle symlink target: {link_target}")
+                # Check for malformed paths without leading / or with ./
+                if not link_target.startswith("/") or link_target.startswith("./"):
+                    # Fix malformed relative path
+                    if link_target.startswith("./"):
+                        correct_target = "/" + link_target[2:]  # Remove ./ and add /
+                    else:
+                        correct_target = "/" + link_target  # Add missing /
+                    ca_bundle_path.unlink()
+                    ca_bundle_path.symlink_to(correct_target)
+                    fixed_count += 1
+                    self.logger.info(f"Fixed CA bundle symlink: {link_target} -> {correct_target}")
+                else:
+                    self.logger.debug(f"CA bundle symlink target is correct: {link_target}")
+            elif ca_bundle_path.exists():
+                self.logger.debug("CA bundle exists but is not a symlink")
+            else:
+                self.logger.debug("CA bundle symlink not found")
+
+            # Add first-boot SSH key generation service for systemd systems
+            systemd_dir = rootfs_dir / "etc/systemd/system"
+            if systemd_dir.exists():
+                self._create_ssh_keygen_service(rootfs_dir)
+
+            if fixed_count > 0:
+                self.logger.info(f"Fixed {fixed_count} RHEL/UBI symlinks")
+            else:
+                self.logger.info("No RHEL/UBI symlinks needed fixing")
+
+        except Exception as e:
+            self.logger.error(f"Failed to fix RHEL/UBI symlinks: {e}")
+
+    def _create_ssh_keygen_service(self, rootfs_dir: Path) -> None:
+        """Create systemd service to generate SSH host keys on first boot."""
+        try:
+            self.logger.info("Creating SSH host key generation service")
+
+            # Create systemd service file
+            systemd_dir = rootfs_dir / "etc/systemd/system"
+            service_file = systemd_dir / "ssh-keygen-firstboot.service"
+
+            service_content = """[Unit]
+Description=Generate SSH host keys on first boot
+After=multi-user.target
+ConditionPathExists=!/etc/ssh/ssh_host_rsa_key
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/ssh-keygen -A
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+            service_file.write_text(service_content)
+            self.logger.info("Created SSH host key generation service")
+
+            # Enable the service
+            multi_user_wants = systemd_dir / "multi-user.target.wants"
+            multi_user_wants.mkdir(exist_ok=True)
+            service_symlink = multi_user_wants / "ssh-keygen-firstboot.service"
+            service_symlink.symlink_to("../ssh-keygen-firstboot.service")
+            self.logger.info("Enabled SSH host key generation service")
+
+        except Exception as e:
+            self.logger.error(f"Failed to create SSH key generation service: {e}")
+
+    def _install_ubi_init_in_template(self, rootfs_dir: Path) -> None:
+        """Install ubi-init in RHEL/UBI template during creation."""
+        try:
+            self.logger.info("Installing ubi-init in RHEL/UBI template")
+
+            # Check if microdnf is available in the container
+            microdnf_path = rootfs_dir / "usr" / "bin" / "microdnf"
+            if not microdnf_path.exists():
+                self.logger.warning("microdnf not found in container, cannot install ubi-init")
+                return
+
+            # Use chroot to install ubi-init in the extracted filesystem
+            import subprocess
+            import tempfile
+
+            # Create a temporary script to run the installation
+            with tempfile.NamedTemporaryFile(mode='w', suffix='.sh', delete=False) as f:
+                install_script = f"""#!/bin/bash
+set -e
+
+# Mount essential filesystems for chroot
+mount -t proc proc {rootfs_dir}/proc 2>/dev/null || true
+mount -t sysfs sysfs {rootfs_dir}/sys 2>/dev/null || true
+mount --bind /dev {rootfs_dir}/dev 2>/dev/null || true
+
+# Function to cleanup mounts
+cleanup() {{
+    umount {rootfs_dir}/dev 2>/dev/null || true
+    umount {rootfs_dir}/sys 2>/dev/null || true
+    umount {rootfs_dir}/proc 2>/dev/null || true
+}}
+
+# Set up cleanup trap
+trap cleanup EXIT
+
+# Try to install ubi-init using microdnf in chroot environment
+chroot {rootfs_dir} /usr/bin/microdnf install -y ubi-init 2>/dev/null || {{
+    echo "Failed to install ubi-init via microdnf, trying to download manually"
+
+    # If microdnf fails, try to download ubi-init manually
+    # First check if we have curl or wget in the container
+    if chroot {rootfs_dir} command -v curl >/dev/null 2>&1; then
+        # Try to download from EPEL or other sources (this is a fallback)
+        echo "ubi-init package not available, using fallback approach"
+    fi
+}}
+
+# Cleanup will run automatically due to trap
+"""
+                f.write(install_script)
+                f.flush()
+                script_path = f.name
+
+            # Make script executable and run it
+            import os
+            os.chmod(script_path, 0o755)
+
+            try:
+                result = subprocess.run(['/bin/bash', script_path],
+                                      capture_output=True, text=True, timeout=60)
+                if result.returncode == 0:
+                    self.logger.info("ubi-init installed successfully in template")
+
+                    # Verify installation
+                    ubi_init_path = rootfs_dir / "usr" / "bin" / "ubi-init"
+                    if ubi_init_path.exists():
+                        self.logger.info("Confirmed ubi-init binary is present")
+                    else:
+                        self.logger.warning("ubi-init installation may have failed")
+                else:
+                    self.logger.warning(f"ubi-init installation failed: {result.stderr}")
+            except subprocess.TimeoutExpired:
+                self.logger.warning("ubi-init installation timed out")
+            except Exception as e:
+                self.logger.warning(f"Error during ubi-init installation: {e}")
+            finally:
+                # Clean up temp script
+                try:
+                    os.unlink(script_path)
+                except:
+                    pass
+
+        except Exception as e:
+            self.logger.error(f"Failed to install ubi-init in template: {e}")
+
     def _setup_init_system_in_template(self, rootfs_dir: Path, container_info: Dict) -> None:
         """Setup appropriate init system during template creation."""
         try:
@@ -1177,9 +1544,30 @@ DISTRIB_DESCRIPTION="Ubuntu 20.04 LTS (Container)"
                 self.logger.info("Created inittab for busybox init (replaced existing)")
 
             else:
-                self.logger.info("Standard Linux system detected, setting up dumb-init")
+                # Detect if this is a RHEL/UBI system
+                config = container_info.get("Config", {})
+                image = config.get("Image", "")
+                os_release_path = rootfs_dir / "etc" / "os-release"
+                is_rhel = False
 
-                # Create init script that uses dumb-init (will be downloaded when container starts)
+                # Check image name first
+                if "ubi" in image.lower() or "rhel" in image.lower() or "registry.access.redhat.com" in image.lower():
+                    is_rhel = True
+                # Check /etc/os-release if it exists
+                elif os_release_path.exists():
+                    try:
+                        os_release_content = os_release_path.read_text()
+                        if 'ID="rhel"' in os_release_content or 'ID=rhel' in os_release_content:
+                            is_rhel = True
+                    except:
+                        pass
+
+                if is_rhel:
+                    self.logger.info("RHEL/UBI system detected, setting up ubi-init")
+                else:
+                    self.logger.info("Standard Linux system detected, setting up dumb-init")
+
+                # Create init script that uses appropriate init system
                 init_path = rootfs_dir / "sbin" / "init"
 
                 # Determine shell to use
@@ -1188,9 +1576,55 @@ DISTRIB_DESCRIPTION="Ubuntu 20.04 LTS (Container)"
                     if (rootfs_dir / "bin" / "sh").exists():
                         shell_path = "/bin/sh"
 
-                # Create the docker command script inline instead of using string substitution
-                # This avoids shell quoting issues with complex multi-line commands
-                init_content = f"""#!/bin/sh
+                if is_rhel:
+                    # Check if systemd is available in RHEL/UBI containers
+                    systemd_path = rootfs_dir / "usr" / "lib" / "systemd" / "systemd"
+                    has_systemd = systemd_path.exists()
+
+                    if has_systemd:
+                        self.logger.info("RHEL/UBI system with systemd detected, preserving systemd init")
+                        # Don't overwrite /sbin/init if systemd is present - keep the original symlink
+                        # Just ensure essential directories exist
+
+                        # Create essential directories that systemd might need
+                        for essential_dir in ["/run", "/var/run", "/tmp", "/var/tmp", "/var/log", "/dev/shm", "/var/cache"]:
+                            dir_path = rootfs_dir / essential_dir.lstrip('/')
+                            dir_path.mkdir(parents=True, exist_ok=True)
+
+                        self.logger.info("Preserved systemd init system for RHEL container")
+                        # Don't create a custom init script - let systemd handle it
+                        return  # Skip custom init script creation
+                    else:
+                        # Install ubi-init for non-systemd RHEL containers
+                        self._install_ubi_init_in_template(rootfs_dir)
+
+                        # Create init script for RHEL/UBI containers using ubi-init
+                        init_content = f"""#!/bin/sh
+# Init script for RHEL/UBI containers with ubi-init
+
+# Create essential directories
+mkdir -p /run /var/run /tmp /var/tmp /var/log /dev/shm /var/cache
+
+# Set up environment
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export HOME="/root"
+
+# Use ubi-init if available, otherwise run directly
+if [ -f /usr/bin/ubi-init ] && [ -x /usr/bin/ubi-init ]; then
+    exec /usr/bin/ubi-init -- {shell_path} -c '
+{docker_command}
+'
+else
+    # Fallback: run without ubi-init
+    exec {shell_path} -c '
+{docker_command}
+'
+fi
+"""
+                        self.logger.info("Created ubi-init based init script")
+                else:
+                    # Create init script for other systems using dumb-init
+                    init_content = f"""#!/bin/sh
 # Init script for Debian/Ubuntu containers with fallback
 
 # Create essential directories
@@ -1224,9 +1658,10 @@ run_docker_command() {{
 # Run the Docker command
 run_docker_command
 """
+                    self.logger.info("Created dumb-init based init script")
+
                 init_path.write_text(init_content)
                 init_path.chmod(0o755)
-                self.logger.info("Created dumb-init based init script")
 
         except Exception as e:
             self.logger.error(f"Failed to setup init system in template: {e}")
@@ -1278,6 +1713,19 @@ exec sleep infinity
             os_name = "alpine-3"
             description = "Alpine Linux (Docker converted)"
             version = "3.16-1"
+        elif "ubi" in image.lower() or "rhel" in image.lower() or "registry.access.redhat.com" in image.lower():
+            if "ubi9" in image.lower() or "rhel9" in image.lower():
+                os_name = "rhel-9"
+                description = "Red Hat Enterprise Linux 9 (UBI) (Docker converted)"
+                version = "9.0-1"
+            elif "ubi8" in image.lower() or "rhel8" in image.lower():
+                os_name = "rhel-8"
+                description = "Red Hat Enterprise Linux 8 (UBI) (Docker converted)"
+                version = "8.0-1"
+            else:
+                os_name = "rhel-9"
+                description = "Red Hat Enterprise Linux (UBI) (Docker converted)"
+                version = "9.0-1"
         else:
             # Default to Ubuntu for unknown images
             os_name = "ubuntu-20"
@@ -1482,9 +1930,7 @@ Description: {description}
                         if start_lxc:
                             container_started = self._start_lxc_container(created_lxc_id)
 
-                        # Copy SSH keys to container (only if container is running)
-                        if start_lxc and container_started:
-                            self._copy_ssh_keys_to_lxc(created_lxc_id)
+                        # SSH keys are now injected during container creation via --ssh-public-keys
 
                     self.proxmox_host = original_host
 
