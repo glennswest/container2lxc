@@ -1,621 +1,475 @@
 #!/usr/bin/env python3
 """
-Test script for container2lxc - Comprehensive container conversion testing
+Automated Test Suite for container2lxc
+Tests containers created by the container2lxc script to verify functionality.
 
-This script tests various types of containers to ensure the container2lxc
-conversion works correctly across different:
-- Base operating systems (Alpine, Ubuntu, Debian, etc.)
-- Applications (web servers, databases, utilities)
-- Init systems (busybox, systemd)
-- Architectures and configurations
+Usage:
+    ./test_container2lxc.py <docker_image_url>
+
+Example:
+    ./test_container2lxc.py nginx:alpine
+    ./test_container2lxc.py registry.access.redhat.com/ubi9/ubi:latest
 """
 
 import subprocess
-import sys
-import time
 import json
+import time
+import sys
+import os
+import socket
+import logging
+from typing import Dict, List, Optional, Tuple
+from datetime import datetime
+import argparse
 from pathlib import Path
-from typing import List, Dict, Tuple, Optional
 
-class Container2LXCTester:
-    def __init__(self, proxmox_host: str = "root@pvex.gw.lo", cleanup: bool = True):
+# Configure logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
+class ContainerTester:
+    def __init__(self, proxmox_host: str = "root@pvex.gw.lo"):
         self.proxmox_host = proxmox_host
-        self.script_path = Path(__file__).parent / "container2lxc.py"
-        self.test_results = []
-        self.container_counter = 200  # Start LXC IDs from 200 for testing
-        self.cleanup_enabled = cleanup
-        self.created_templates = []  # Track templates for cleanup
-        self.pulled_images = []  # Track Docker images for cleanup
+        self.test_results = {}
+        self.test_container_id = None
+        self.test_dhcp_container_id = None
+        self.static_ip = "192.168.1.199"  # Test static IP
+        self.dhcp_ip_range = "192.168.1.0/24"  # Expected DHCP range
+        self.gateway = "192.168.1.1"
 
-    def get_test_containers(self) -> List[Dict[str, str]]:
-        """
-        Comprehensive list of containers to test, covering various scenarios:
-
-        Categories tested:
-        1. Web Servers - Different architectures and configurations
-        2. Databases - Various database engines
-        3. Programming Language Runtimes - Different language ecosystems
-        4. System Utilities - Core Linux utilities and tools
-        5. Application Servers - Java, Node.js, etc.
-        6. Message Queues - Communication middleware
-        7. Caching Systems - In-memory data stores
-        8. Minimal/Distroless - Lightweight container images
-        """
-
-        return [
-            # === WEB SERVERS ===
-            {
-                "image": "nginx:alpine",
-                "name": "nginx-alpine-test",
-                "category": "web-server",
-                "description": "Nginx on Alpine Linux (busybox)",
-                "expected_process": "nginx",
-                "test_command": "curl -f http://localhost/ || echo 'nginx not accessible'"
-            },
-            {
-                "image": "nginx:latest",
-                "name": "nginx-debian-test",
-                "category": "web-server",
-                "description": "Nginx on Debian (systemd)",
-                "expected_process": "nginx",
-                "test_command": "curl -f http://localhost/ || echo 'nginx not accessible'"
-            },
-            {
-                "image": "httpd:alpine",
-                "name": "apache-alpine-test",
-                "category": "web-server",
-                "description": "Apache HTTP Server on Alpine",
-                "expected_process": "httpd",
-                "test_command": "curl -f http://localhost/ || echo 'apache not accessible'"
-            },
-            {
-                "image": "caddy:alpine",
-                "name": "caddy-alpine-test",
-                "category": "web-server",
-                "description": "Caddy web server on Alpine",
-                "expected_process": "caddy",
-                "test_command": "curl -f http://localhost:2019/config/ || echo 'caddy admin not accessible'"
-            },
-
-            # === DATABASES ===
-            {
-                "image": "redis:alpine",
-                "name": "redis-alpine-test",
-                "category": "database",
-                "description": "Redis in-memory database on Alpine",
-                "expected_process": "redis-server",
-                "test_command": "redis-cli ping || echo 'redis not responding'"
-            },
-            {
-                "image": "postgres:alpine",
-                "name": "postgres-alpine-test",
-                "category": "database",
-                "description": "PostgreSQL database on Alpine",
-                "expected_process": "postgres",
-                "test_command": "pg_isready -h localhost || echo 'postgres not ready'"
-            },
-            {
-                "image": "mysql:latest",
-                "name": "mysql-debian-test",
-                "category": "database",
-                "description": "MySQL database on Debian",
-                "expected_process": "mysqld",
-                "test_command": "mysqladmin ping || echo 'mysql not responding'"
-            },
-            {
-                "image": "mariadb:latest",
-                "name": "mariadb-debian-test",
-                "category": "database",
-                "description": "MariaDB database on Debian",
-                "expected_process": "mariadbd",
-                "test_command": "mysqladmin ping || echo 'mariadb not responding'"
-            },
-            {
-                "image": "mongo:latest",
-                "name": "mongodb-debian-test",
-                "category": "database",
-                "description": "MongoDB NoSQL database",
-                "expected_process": "mongod",
-                "test_command": "mongosh --eval 'db.runCommand(\"ping\")' || echo 'mongodb not responding'"
-            },
-
-            # === PROGRAMMING LANGUAGE RUNTIMES ===
-            {
-                "image": "node:alpine",
-                "name": "node-alpine-test",
-                "category": "runtime",
-                "description": "Node.js runtime on Alpine",
-                "expected_process": "node",
-                "test_command": "node --version"
-            },
-            {
-                "image": "python:alpine",
-                "name": "python-alpine-test",
-                "category": "runtime",
-                "description": "Python runtime on Alpine",
-                "expected_process": "python",
-                "test_command": "python --version"
-            },
-            {
-                "image": "openjdk:alpine",
-                "name": "java-alpine-test",
-                "category": "runtime",
-                "description": "OpenJDK Java runtime on Alpine",
-                "expected_process": "java",
-                "test_command": "java -version"
-            },
-            {
-                "image": "golang:alpine",
-                "name": "go-alpine-test",
-                "category": "runtime",
-                "description": "Go programming language on Alpine",
-                "expected_process": "go",
-                "test_command": "go version"
-            },
-            {
-                "image": "ruby:alpine",
-                "name": "ruby-alpine-test",
-                "category": "runtime",
-                "description": "Ruby runtime on Alpine",
-                "expected_process": "ruby",
-                "test_command": "ruby --version"
-            },
-
-            # === SYSTEM UTILITIES ===
-            {
-                "image": "busybox:latest",
-                "name": "busybox-test",
-                "category": "utility",
-                "description": "Minimal busybox utilities",
-                "expected_process": "sh",
-                "test_command": "busybox --help | head -5"
-            },
-            {
-                "image": "alpine:latest",
-                "name": "alpine-base-test",
-                "category": "utility",
-                "description": "Base Alpine Linux system",
-                "expected_process": "sh",
-                "test_command": "cat /etc/alpine-release"
-            },
-            {
-                "image": "ubuntu:20.04",
-                "name": "ubuntu-base-test",
-                "category": "utility",
-                "description": "Base Ubuntu 20.04 system",
-                "expected_process": "bash",
-                "test_command": "cat /etc/os-release | grep VERSION_ID"
-            },
-            {
-                "image": "debian:bullseye-slim",
-                "name": "debian-base-test",
-                "category": "utility",
-                "description": "Minimal Debian system",
-                "expected_process": "bash",
-                "test_command": "cat /etc/debian_version"
-            },
-            {
-                "image": "centos:7",
-                "name": "centos-base-test",
-                "category": "utility",
-                "description": "CentOS 7 base system",
-                "expected_process": "bash",
-                "test_command": "cat /etc/centos-release"
-            },
-
-            # === APPLICATION SERVERS ===
-            {
-                "image": "tomcat:alpine",
-                "name": "tomcat-alpine-test",
-                "category": "app-server",
-                "description": "Apache Tomcat on Alpine",
-                "expected_process": "java",
-                "test_command": "curl -f http://localhost:8080/ || echo 'tomcat not accessible'"
-            },
-            {
-                "image": "jetty:alpine",
-                "name": "jetty-alpine-test",
-                "category": "app-server",
-                "description": "Eclipse Jetty on Alpine",
-                "expected_process": "java",
-                "test_command": "curl -f http://localhost:8080/ || echo 'jetty not accessible'"
-            },
-
-            # === MESSAGE QUEUES ===
-            {
-                "image": "rabbitmq:alpine",
-                "name": "rabbitmq-alpine-test",
-                "category": "message-queue",
-                "description": "RabbitMQ message broker on Alpine",
-                "expected_process": "rabbitmq",
-                "test_command": "rabbitmqctl status || echo 'rabbitmq not responding'"
-            },
-
-            # === CACHING SYSTEMS ===
-            {
-                "image": "memcached:alpine",
-                "name": "memcached-alpine-test",
-                "category": "cache",
-                "description": "Memcached on Alpine",
-                "expected_process": "memcached",
-                "test_command": "echo 'stats' | nc localhost 11211 || echo 'memcached not responding'"
-            },
-
-            # === MINIMAL/DISTROLESS ===
-            {
-                "image": "scratch",
-                "name": "scratch-test",
-                "category": "minimal",
-                "description": "Minimal scratch base image",
-                "expected_process": "sleep",
-                "test_command": "echo 'scratch container test'",
-                "skip_reason": "scratch images have no shell or utilities"
-            }
-        ]
-
-    def run_command(self, cmd: List[str], timeout: int = 300) -> Tuple[bool, str, str]:
+    def run_command(self, cmd: List[str], timeout: int = 30) -> Tuple[bool, str, str]:
         """Run a command and return success, stdout, stderr."""
         try:
             result = subprocess.run(
                 cmd,
                 capture_output=True,
                 text=True,
-                timeout=timeout
+                timeout=timeout,
+                check=False
             )
             return result.returncode == 0, result.stdout, result.stderr
         except subprocess.TimeoutExpired:
-            return False, "", f"Command timed out after {timeout}s"
+            return False, "", f"Command timed out after {timeout} seconds"
         except Exception as e:
             return False, "", str(e)
 
-    def cleanup_docker_image(self, image: str) -> None:
-        """Remove Docker image from local system."""
-        if not self.cleanup_enabled:
-            return
+    def ssh_command(self, cmd: str, timeout: int = 30) -> Tuple[bool, str, str]:
+        """Run command on Proxmox host via SSH."""
+        full_cmd = ["ssh", self.proxmox_host, cmd]
+        return self.run_command(full_cmd, timeout)
 
-        try:
-            print(f"    Cleaning up Docker image: {image}")
-            # Remove the image
-            subprocess.run(["docker", "rmi", image],
-                         capture_output=True, timeout=60)
-        except Exception as e:
-            print(f"    Warning: Failed to cleanup Docker image {image}: {e}")
+    def pct_exec(self, container_id: int, cmd: str, timeout: int = 30) -> Tuple[bool, str, str]:
+        """Execute command inside LXC container."""
+        pct_cmd = f"pct exec {container_id} -- {cmd}"
+        return self.ssh_command(pct_cmd, timeout)
 
-    def cleanup_lxc_template(self, template_name: str) -> None:
-        """Remove LXC template from Proxmox server."""
-        if not self.cleanup_enabled:
-            return
+    def get_next_available_vmid(self) -> int:
+        """Find next available VMID starting from 500."""
+        success, stdout, stderr = self.ssh_command("pct list")
+        if not success:
+            logger.error(f"Failed to list containers: {stderr}")
+            return 500
 
-        try:
-            print(f"    Cleaning up LXC template: {template_name}")
-            # Remove template from Proxmox server
-            template_path = f"/var/lib/vz/template/cache/{template_name}.tar.gz"
-            subprocess.run(["ssh", self.proxmox_host, "rm", "-f", template_path],
-                         capture_output=True, timeout=60)
+        used_ids = set()
+        for line in stdout.split('\n')[1:]:  # Skip header
+            if line.strip():
+                parts = line.split()
+                if parts:
+                    try:
+                        used_ids.add(int(parts[0]))
+                    except ValueError:
+                        continue
 
-            # Also remove local template file if it exists
-            local_template = f"/tmp/{template_name}.tar.gz"
-            subprocess.run(["rm", "-f", local_template],
-                         capture_output=True, timeout=30)
-        except Exception as e:
-            print(f"    Warning: Failed to cleanup template {template_name}: {e}")
+        # Start from 500 to avoid conflicts with existing containers
+        for vmid in range(500, 1000):
+            if vmid not in used_ids:
+                return vmid
 
-    def cleanup_all(self) -> None:
-        """Clean up all Docker images and LXC templates created during testing."""
-        if not self.cleanup_enabled:
-            print("Cleanup disabled - skipping cleanup")
-            return
+        raise RuntimeError("No available VMID found in range 500-999")
 
-        print("\nCleaning up test artifacts...")
+    def create_container_with_container2lxc(self, docker_image: str) -> Tuple[bool, str]:
+        """Create LXC template using container2lxc script."""
+        logger.info(f"Creating template from {docker_image}")
 
-        # Clean up LXC templates
-        for template_name in self.created_templates:
-            self.cleanup_lxc_template(template_name)
+        # Generate template name from docker image
+        template_name = docker_image.replace(":", "_").replace("/", "_").replace(".", "_")
+        template_name = f"test_{template_name}_{int(time.time())}"
 
-        # Clean up Docker images
-        for image in self.pulled_images:
-            self.cleanup_docker_image(image)
-
-        # Prune unused Docker containers and images
-        try:
-            print("    Pruning unused Docker containers...")
-            subprocess.run(["docker", "container", "prune", "-f"],
-                         capture_output=True, timeout=120)
-            print("    Pruning unused Docker images...")
-            subprocess.run(["docker", "image", "prune", "-f"],
-                         capture_output=True, timeout=120)
-        except Exception as e:
-            print(f"    Warning: Failed to prune Docker resources: {e}")
-
-        print("Cleanup completed.")
-
-    def create_template(self, container: Dict[str, str]) -> Tuple[bool, str]:
-        """Create LXC template from container image."""
-        print(f"  Creating template from {container['image']}...")
-
-        # Track images and templates for cleanup
-        if container['image'] not in self.pulled_images:
-            self.pulled_images.append(container['image'])
-        if container['name'] not in self.created_templates:
-            self.created_templates.append(container['name'])
-
-        cmd = [
-            "python3", str(self.script_path),
-            container['image'],
-            "-n", container['name'],
-            "--verbose"
-        ]
-
-        success, stdout, stderr = self.run_command(cmd, timeout=600)
+        # Run container2lxc script
+        success, stdout, stderr = self.run_command([
+            "./container2lxc.py",
+            docker_image,
+            "-n", template_name,
+            "-v"
+        ], timeout=300)  # 5 minutes timeout
 
         if success:
-            return True, "Template created successfully"
+            logger.info(f"Template {template_name} created successfully")
+            return True, template_name
         else:
-            return False, f"Template creation failed: {stderr}\n{stdout}"
+            logger.error(f"Failed to create template: {stderr}")
+            return False, ""
 
-    def create_and_test_container(self, container: Dict[str, str]) -> Dict[str, any]:
-        """Create LXC container and test its functionality."""
-        lxc_id = self.container_counter
-        self.container_counter += 1
+    def create_test_containers(self, template_name: str) -> Tuple[bool, int, int]:
+        """Create test containers with static IP and DHCP."""
+        # Get available VMIDs
+        static_vmid = self.get_next_available_vmid()
+        dhcp_vmid = static_vmid + 1
 
-        result = {
-            "image": container['image'],
-            "name": container['name'],
-            "category": container['category'],
-            "description": container['description'],
-            "lxc_id": lxc_id,
-            "template_creation": False,
-            "container_creation": False,
-            "container_start": False,
-            "process_check": False,
-            "functionality_test": False,
-            "errors": [],
-            "details": {}
-        }
+        # Create static IP container
+        logger.info(f"Creating static IP container {static_vmid}")
+        static_cmd = (
+            f"pct create {static_vmid} local:vztmpl/{template_name}.tar.gz "
+            f"--hostname test-static --memory 512 --cores 1 "
+            f"--net0 name=eth0,bridge=vmbr0,ip={self.static_ip}/24,gw={self.gateway} "
+            f"--rootfs local-lvm:8 --unprivileged 1"
+        )
+        success, stdout, stderr = self.ssh_command(static_cmd, timeout=120)
+        if not success:
+            logger.error(f"Failed to create static container: {stderr}")
+            return False, 0, 0
 
-        # Skip containers marked to skip
-        if container.get('skip_reason'):
-            result['errors'].append(f"Skipped: {container['skip_reason']}")
+        # Create DHCP container
+        logger.info(f"Creating DHCP container {dhcp_vmid}")
+        dhcp_cmd = (
+            f"pct create {dhcp_vmid} local:vztmpl/{template_name}.tar.gz "
+            f"--hostname test-dhcp --memory 512 --cores 1 "
+            f"--net0 name=eth0,bridge=vmbr0,ip=dhcp "
+            f"--rootfs local-lvm:8 --unprivileged 1"
+        )
+        success, stdout, stderr = self.ssh_command(dhcp_cmd, timeout=120)
+        if not success:
+            logger.error(f"Failed to create DHCP container: {stderr}")
+            # Cleanup static container
+            self.ssh_command(f"pct destroy {static_vmid}")
+            return False, 0, 0
+
+        return True, static_vmid, dhcp_vmid
+
+    def test_container_boot(self, container_id: int, test_type: str) -> Dict:
+        """Test if container boots and stays running."""
+        result = {"test": "boot", "type": test_type, "status": "FAIL", "details": ""}
+
+        # Start container
+        logger.info(f"Starting {test_type} container {container_id}")
+        success, stdout, stderr = self.ssh_command(f"pct start {container_id}")
+        if not success:
+            result["details"] = f"Failed to start: {stderr}"
             return result
 
-        try:
-            # Step 1: Create template
-            template_success, template_msg = self.create_template(container)
-            result['template_creation'] = template_success
-            result['details']['template_message'] = template_msg
+        # Wait for container to boot
+        time.sleep(10)
 
-            if not template_success:
-                result['errors'].append(f"Template creation failed: {template_msg}")
+        # Check if container is running
+        success, stdout, stderr = self.ssh_command(f"pct status {container_id}")
+        if not success or "running" not in stdout.lower():
+            result["details"] = f"Container not running after start: {stdout}"
+            return result
+
+        # Wait longer and check stability
+        time.sleep(20)
+        success, stdout, stderr = self.ssh_command(f"pct status {container_id}")
+        if not success or "running" not in stdout.lower():
+            result["details"] = f"Container crashed after 30 seconds: {stdout}"
+            return result
+
+        result["status"] = "PASS"
+        result["details"] = "Container boots and stays running"
+        return result
+
+    def test_console_access(self, container_id: int, test_type: str) -> Dict:
+        """Test console access to container."""
+        result = {"test": "console", "type": test_type, "status": "FAIL", "details": ""}
+
+        # Test basic command execution
+        success, stdout, stderr = self.pct_exec(container_id, "echo 'console test'", timeout=10)
+        if not success:
+            result["details"] = f"Console command failed: {stderr}"
+            return result
+
+        if "console test" not in stdout:
+            result["details"] = f"Console output unexpected: {stdout}"
+            return result
+
+        # Test system info access
+        success, stdout, stderr = self.pct_exec(container_id, "uname -a", timeout=10)
+        if not success:
+            result["details"] = f"System command failed: {stderr}"
+            return result
+
+        result["status"] = "PASS"
+        result["details"] = f"Console working, system: {stdout.strip()[:50]}..."
+        return result
+
+    def test_network_connectivity(self, container_id: int, test_type: str, expected_ip: str = None) -> Dict:
+        """Test network configuration and connectivity."""
+        result = {"test": "network", "type": test_type, "status": "FAIL", "details": ""}
+
+        # Get IP address
+        success, stdout, stderr = self.pct_exec(container_id, "ip addr show eth0", timeout=10)
+        if not success:
+            result["details"] = f"Failed to get network info: {stderr}"
+            return result
+
+        # Extract IP address
+        import re
+        ip_match = re.search(r'inet (\d+\.\d+\.\d+\.\d+)/\d+', stdout)
+        if not ip_match:
+            result["details"] = "No IP address found on eth0"
+            return result
+
+        actual_ip = ip_match.group(1)
+
+        # For static IP, verify it matches expected
+        if test_type == "static" and expected_ip:
+            if actual_ip != expected_ip:
+                result["details"] = f"Static IP mismatch: expected {expected_ip}, got {actual_ip}"
                 return result
 
-            # Step 2: Create LXC container
-            print(f"  Creating LXC container {lxc_id}...")
-            create_cmd = [
-                "ssh", self.proxmox_host,
-                "pct", "create", str(lxc_id),
-                f"local:vztmpl/{container['name']}.tar.gz",
-                f"--hostname", f"{container['name']}.test.local",
-                "--unprivileged=0",
-                "--memory", "512",
-                "--cores", "1",
-                "--rootfs", "local-lvm:8",
-                "--net0", "name=eth0,bridge=vmbr0,ip=dhcp"
-            ]
-
-            success, stdout, stderr = self.run_command(create_cmd)
-            result['container_creation'] = success
-            result['details']['create_output'] = stdout if success else stderr
-
-            if not success:
-                result['errors'].append(f"Container creation failed: {stderr}")
+        # For DHCP, verify IP is in expected range
+        if test_type == "dhcp":
+            if not actual_ip.startswith("192.168.1."):
+                result["details"] = f"DHCP IP outside expected range: {actual_ip}"
                 return result
 
-            # Step 3: Start container
-            print(f"  Starting container {lxc_id}...")
-            start_cmd = ["ssh", self.proxmox_host, "pct", "start", str(lxc_id)]
-            success, stdout, stderr = self.run_command(start_cmd)
-            result['container_start'] = success
-            result['details']['start_output'] = stdout if success else stderr
+        # Test routing
+        success, stdout, stderr = self.pct_exec(container_id, "ip route show", timeout=10)
+        if not success:
+            result["details"] = f"Failed to get routing info: {stderr}"
+            return result
 
-            if not success:
-                result['errors'].append(f"Container start failed: {stderr}")
-                return result
+        if "default via" not in stdout:
+            result["details"] = "No default route configured"
+            return result
 
-            # Wait for container to fully start
-            time.sleep(10)
+        # Test connectivity to gateway (if ping is available)
+        success, stdout, stderr = self.pct_exec(container_id, f"ping -c 1 -W 3 {self.gateway}", timeout=10)
+        gateway_reachable = success and "1 received" in stdout
 
-            # Step 4: Check container status and processes
-            print(f"  Checking container {lxc_id} processes...")
-            status_cmd = ["ssh", self.proxmox_host, "pct", "status", str(lxc_id)]
-            success, stdout, stderr = self.run_command(status_cmd)
+        result["status"] = "PASS"
+        result["details"] = f"IP: {actual_ip}, Gateway: {'reachable' if gateway_reachable else 'not tested'}"
+        return result
 
-            if success and "running" in stdout:
-                result['details']['status'] = "running"
+    def test_ssh_access(self, container_id: int, test_type: str) -> Dict:
+        """Test SSH access to container."""
+        result = {"test": "ssh", "type": test_type, "status": "FAIL", "details": ""}
 
-                # Get process list
-                ps_cmd = ["ssh", self.proxmox_host, "pct", "exec", str(lxc_id), "--", "ps", "aux"]
-                ps_success, ps_stdout, ps_stderr = self.run_command(ps_cmd)
-
-                if ps_success:
-                    result['process_check'] = True
-                    result['details']['processes'] = ps_stdout
-
-                    # Check for expected process
-                    expected_process = container.get('expected_process')
-                    if expected_process and expected_process in ps_stdout:
-                        result['details']['expected_process_found'] = True
-                    else:
-                        result['details']['expected_process_found'] = False
-                        if expected_process:
-                            result['errors'].append(f"Expected process '{expected_process}' not found")
-                else:
-                    result['errors'].append(f"Process check failed: {ps_stderr}")
+        # First check if SSH service is running
+        success, stdout, stderr = self.pct_exec(container_id, "systemctl is-active sshd", timeout=10)
+        if success and "active" in stdout:
+            ssh_status = "running"
+        else:
+            # Try alternative SSH service names
+            success, stdout, stderr = self.pct_exec(container_id, "systemctl is-active ssh", timeout=10)
+            if success and "active" in stdout:
+                ssh_status = "running"
             else:
-                result['errors'].append(f"Container not running: {stdout}")
+                ssh_status = "not running"
 
-            # Step 5: Test functionality (if container is running)
-            if result['process_check'] and container.get('test_command'):
-                print(f"  Testing functionality for {lxc_id}...")
-                test_cmd = [
-                    "ssh", self.proxmox_host,
-                    "pct", "exec", str(lxc_id), "--",
-                    "sh", "-c", container['test_command']
-                ]
-                success, stdout, stderr = self.run_command(test_cmd, timeout=30)
-                result['functionality_test'] = success
-                result['details']['test_output'] = stdout if success else stderr
+        # Check if SSH port is listening
+        success, stdout, stderr = self.pct_exec(container_id, "ss -tlnp | grep :22", timeout=10)
+        port_22_open = success and ":22" in stdout
 
-                if not success:
-                    result['errors'].append(f"Functionality test failed: {stderr}")
-
-        except Exception as e:
-            result['errors'].append(f"Unexpected error: {str(e)}")
-
-        finally:
-            # Cleanup: Stop and destroy container
-            try:
-                print(f"  Cleaning up container {lxc_id}...")
-                subprocess.run(["ssh", self.proxmox_host, "pct", "stop", str(lxc_id)],
-                             capture_output=True, timeout=60)
-                subprocess.run(["ssh", self.proxmox_host, "pct", "destroy", str(lxc_id)],
-                             capture_output=True, timeout=60)
-            except:
-                pass  # Cleanup errors are not critical
-
-            # Clean up template after test (if enabled)
-            if self.cleanup_enabled and not container.get('skip_reason'):
-                self.cleanup_lxc_template(container['name'])
-                # Remove from tracking list since we've cleaned it up
-                if container['name'] in self.created_templates:
-                    self.created_templates.remove(container['name'])
+        if ssh_status == "running" and port_22_open:
+            result["status"] = "PASS"
+            result["details"] = "SSH service active and port 22 open"
+        elif ssh_status == "running":
+            result["status"] = "PARTIAL"
+            result["details"] = "SSH service active but port 22 not detected"
+        elif port_22_open:
+            result["status"] = "PARTIAL"
+            result["details"] = "Port 22 open but SSH service not detected as active"
+        else:
+            result["status"] = "FAIL"
+            result["details"] = "SSH service not running and port 22 not open"
 
         return result
 
-    def run_tests(self, categories: Optional[List[str]] = None,
-                  max_containers: Optional[int] = None) -> None:
-        """Run tests on specified categories or all containers."""
-        containers = self.get_test_containers()
+    def cleanup_containers(self):
+        """Clean up test containers."""
+        if self.test_container_id:
+            logger.info(f"Cleaning up static container {self.test_container_id}")
+            self.ssh_command(f"pct stop {self.test_container_id}")
+            self.ssh_command(f"pct destroy {self.test_container_id}")
 
-        # Filter by categories if specified
-        if categories:
-            containers = [c for c in containers if c['category'] in categories]
+        if self.test_dhcp_container_id:
+            logger.info(f"Cleaning up DHCP container {self.test_dhcp_container_id}")
+            self.ssh_command(f"pct stop {self.test_dhcp_container_id}")
+            self.ssh_command(f"pct destroy {self.test_dhcp_container_id}")
 
-        # Limit number of containers if specified
-        if max_containers:
-            containers = containers[:max_containers]
+    def run_full_test_suite(self, docker_image: str) -> Dict:
+        """Run complete test suite for a Docker image."""
+        logger.info(f"Starting full test suite for {docker_image}")
 
-        print(f"Testing {len(containers)} containers...")
-        print("=" * 80)
+        suite_results = {
+            "image": docker_image,
+            "timestamp": datetime.now().isoformat(),
+            "template_creation": {"status": "FAIL", "details": ""},
+            "static_tests": [],
+            "dhcp_tests": [],
+            "summary": {"total": 0, "passed": 0, "failed": 0, "partial": 0}
+        }
 
-        for i, container in enumerate(containers, 1):
-            print(f"\n[{i}/{len(containers)}] Testing: {container['description']}")
-            print(f"Image: {container['image']}")
-            print("-" * 60)
+        try:
+            # Step 1: Create template with container2lxc
+            success, template_name = self.create_container_with_container2lxc(docker_image)
+            if not success:
+                suite_results["template_creation"]["details"] = "Failed to create template"
+                return suite_results
 
-            result = self.create_and_test_container(container)
-            self.test_results.append(result)
+            suite_results["template_creation"]["status"] = "PASS"
+            suite_results["template_creation"]["details"] = f"Template {template_name} created"
 
-            # Print immediate results
-            status = "✅ PASS" if all([
-                result['template_creation'],
-                result['container_creation'],
-                result['container_start'],
-                result['process_check']
-            ]) else "❌ FAIL"
+            # Step 2: Create test containers
+            success, static_vmid, dhcp_vmid = self.create_test_containers(template_name)
+            if not success:
+                suite_results["template_creation"]["details"] += " but container creation failed"
+                return suite_results
 
-            print(f"Result: {status}")
-            if result['errors']:
-                for error in result['errors']:
-                    print(f"  Error: {error}")
+            self.test_container_id = static_vmid
+            self.test_dhcp_container_id = dhcp_vmid
 
-        # Print final summary
-        self.print_summary()
+            # Step 3: Test static IP container
+            logger.info("Testing static IP container")
+            static_tests = [
+                self.test_container_boot(static_vmid, "static"),
+                self.test_console_access(static_vmid, "static"),
+                self.test_network_connectivity(static_vmid, "static", self.static_ip),
+                self.test_ssh_access(static_vmid, "static")
+            ]
+            suite_results["static_tests"] = static_tests
 
-        # Final cleanup of any remaining artifacts
-        self.cleanup_all()
+            # Step 4: Test DHCP container
+            logger.info("Testing DHCP container")
+            dhcp_tests = [
+                self.test_container_boot(dhcp_vmid, "dhcp"),
+                self.test_console_access(dhcp_vmid, "dhcp"),
+                self.test_network_connectivity(dhcp_vmid, "dhcp"),
+                self.test_ssh_access(dhcp_vmid, "dhcp")
+            ]
+            suite_results["dhcp_tests"] = dhcp_tests
 
-    def print_summary(self) -> None:
-        """Print detailed test summary."""
-        print("\n" + "=" * 80)
-        print("TEST SUMMARY")
-        print("=" * 80)
+            # Step 5: Calculate summary
+            all_tests = static_tests + dhcp_tests
+            suite_results["summary"]["total"] = len(all_tests)
+            for test in all_tests:
+                if test["status"] == "PASS":
+                    suite_results["summary"]["passed"] += 1
+                elif test["status"] == "PARTIAL":
+                    suite_results["summary"]["partial"] += 1
+                else:
+                    suite_results["summary"]["failed"] += 1
 
-        categories = {}
-        total_tests = len(self.test_results)
-        passed_tests = 0
+        except Exception as e:
+            logger.error(f"Test suite failed with exception: {e}")
+            suite_results["error"] = str(e)
 
-        for result in self.test_results:
-            category = result['category']
-            if category not in categories:
-                categories[category] = {'total': 0, 'passed': 0, 'failed': []}
+        finally:
+            # Cleanup
+            self.cleanup_containers()
 
-            categories[category]['total'] += 1
+        return suite_results
 
-            # Consider test passed if basic functionality works
-            if (result['template_creation'] and
-                result['container_creation'] and
-                result['container_start'] and
-                result['process_check']):
-                categories[category]['passed'] += 1
-                passed_tests += 1
-            else:
-                categories[category]['failed'].append(result['name'])
+    def print_results_table(self, results: Dict):
+        """Print test results in a formatted table."""
+        print("\n" + "="*80)
+        print(f"TEST RESULTS FOR: {results['image']}")
+        print(f"Timestamp: {results['timestamp']}")
+        print("="*80)
 
-        print(f"Overall Results: {passed_tests}/{total_tests} tests passed "
-              f"({passed_tests/total_tests*100:.1f}%)")
-        print()
+        # Template creation status
+        template_status = results["template_creation"]["status"]
+        print(f"Template Creation: {template_status} - {results['template_creation']['details']}")
 
-        # Results by category
-        for category, stats in categories.items():
-            print(f"{category.upper().replace('-', ' ')}:")
-            print(f"  {stats['passed']}/{stats['total']} passed")
-            if stats['failed']:
-                print(f"  Failed: {', '.join(stats['failed'])}")
-        print()
+        if template_status != "PASS":
+            return
 
-        # Detailed failures
-        failed_results = [r for r in self.test_results if r['errors']]
-        if failed_results:
-            print("DETAILED FAILURE ANALYSIS:")
-            print("-" * 40)
-            for result in failed_results:
-                print(f"\n{result['name']} ({result['image']}):")
-                for error in result['errors']:
-                    print(f"  • {error}")
+        # Test results table
+        print("\nTest Results:")
+        print(f"{'Test Type':<15} {'Network':<10} {'Boot':<8} {'Console':<10} {'Network':<10} {'SSH':<8}")
+        print("-" * 70)
+
+        for test_type, tests in [("Static IP", results["static_tests"]), ("DHCP", results["dhcp_tests"])]:
+            if not tests:
+                continue
+
+            row = f"{test_type:<15} "
+            row += f"{test_type.split()[0]:<10} "
+
+            # Extract results by test name
+            test_results = {test["test"]: test["status"] for test in tests}
+
+            row += f"{test_results.get('boot', 'N/A'):<8} "
+            row += f"{test_results.get('console', 'N/A'):<10} "
+            row += f"{test_results.get('network', 'N/A'):<10} "
+            row += f"{test_results.get('ssh', 'N/A'):<8}"
+
+            print(row)
+
+        # Summary
+        summary = results["summary"]
+        print(f"\nSummary: {summary['passed']}/{summary['total']} tests passed")
+        if summary['partial'] > 0:
+            print(f"         {summary['partial']} tests partially passed")
+        if summary['failed'] > 0:
+            print(f"         {summary['failed']} tests failed")
+
+        # Detailed results
+        print("\nDetailed Results:")
+        for test_type, tests in [("Static IP", results["static_tests"]), ("DHCP", results["dhcp_tests"])]:
+            if not tests:
+                continue
+            print(f"\n{test_type} Container:")
+            for test in tests:
+                status_symbol = "✅" if test["status"] == "PASS" else "⚠️" if test["status"] == "PARTIAL" else "❌"
+                print(f"  {status_symbol} {test['test'].title()}: {test['details']}")
 
 def main():
-    """Main test runner with command-line options."""
-    import argparse
-
-    parser = argparse.ArgumentParser(description="Test container2lxc conversion")
-    parser.add_argument("--categories", nargs="+",
-                       choices=["web-server", "database", "runtime", "utility",
-                               "app-server", "message-queue", "cache", "minimal"],
-                       help="Test specific categories only")
-    parser.add_argument("--max-containers", type=int,
-                       help="Limit number of containers to test")
-    parser.add_argument("--proxmox-host", default="root@pvex.gw.lo",
-                       help="Proxmox host for testing")
-    parser.add_argument("--no-cleanup", action="store_true",
-                       help="Skip cleanup of images and templates (useful for debugging)")
+    parser = argparse.ArgumentParser(description="Test containers created by container2lxc")
+    parser.add_argument("docker_image", help="Docker image URL (same as container2lxc input)")
+    parser.add_argument("--proxmox-host", default="root@pvex.gw.lo", help="Proxmox host SSH connection string")
+    parser.add_argument("--static-ip", default="192.168.1.199", help="Static IP to use for testing")
+    parser.add_argument("--output", "-o", help="Save results to JSON file")
 
     args = parser.parse_args()
 
-    tester = Container2LXCTester(proxmox_host=args.proxmox_host,
-                               cleanup=not args.no_cleanup)
+    # Initialize tester
+    tester = ContainerTester(args.proxmox_host)
+    if args.static_ip:
+        tester.static_ip = args.static_ip
 
-    print("Container2LXC Comprehensive Test Suite")
-    print("======================================")
-    print(f"Proxmox Host: {args.proxmox_host}")
-    print(f"Cleanup: {'Disabled' if args.no_cleanup else 'Enabled'}")
+    # Run tests
+    try:
+        results = tester.run_full_test_suite(args.docker_image)
 
-    if args.categories:
-        print(f"Testing Categories: {', '.join(args.categories)}")
-    if args.max_containers:
-        print(f"Max Containers: {args.max_containers}")
-    print()
+        # Print results
+        tester.print_results_table(results)
 
-    tester.run_tests(categories=args.categories, max_containers=args.max_containers)
+        # Save to file if requested
+        if args.output:
+            with open(args.output, 'w') as f:
+                json.dump(results, f, indent=2)
+            print(f"\nResults saved to {args.output}")
+
+        # Exit with appropriate code
+        if results["summary"]["failed"] > 0:
+            sys.exit(1)
+        elif results["summary"]["partial"] > 0:
+            sys.exit(2)
+        else:
+            sys.exit(0)
+
+    except KeyboardInterrupt:
+        logger.info("Test interrupted by user")
+        tester.cleanup_containers()
+        sys.exit(130)
+    except Exception as e:
+        logger.error(f"Test failed with error: {e}")
+        tester.cleanup_containers()
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()
