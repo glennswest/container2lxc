@@ -21,6 +21,19 @@ source venv/bin/activate
 deactivate
 ```
 
+#### Configuration
+The tool uses a configuration file `~/.container2lxc` with the following default settings:
+
+```ini
+[DEFAULT]
+proxmox_host = root@proxmox.local
+output_dir = /tmp
+template_format = proxmox
+root_password = Secret!
+```
+
+**Security Note**: The `root_password` setting is used for RHEL/UBI containers to set the root password during template creation. Change this default password for production use.
+
 #### Python Development
 ```bash
 # Install dependencies (currently none required)
